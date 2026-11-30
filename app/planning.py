@@ -1,7 +1,7 @@
 """Pure planning logic: scoring, clustering, feasibility rules. No I/O, no LLM."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from .models import Alert, DayPlan, ItineraryPlan, Place, RiskLevel
 
@@ -70,7 +70,16 @@ def to_minutes(clock: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
-def review_day(day: DayPlan, places: dict[str, Place]) -> list[str]:
+def format_minutes(total_minutes: int) -> str:
+    hours, minutes = divmod(max(0, total_minutes), 60)
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def review_day(
+    day: DayPlan,
+    places: dict[str, Place],
+    travel_minutes_lookup: Mapping[tuple[str, str], int] | None = None,
+) -> list[str]:
     """Feasibility rules for one day. Returns human-readable issues (empty means OK)."""
     label = f"Day {day.day}"
     issues: list[str] = []
@@ -84,10 +93,18 @@ def review_day(day: DayPlan, places: dict[str, Place]) -> list[str]:
             continue
         start = to_minutes(stop.start_time)
         if previous_place is not None and previous_end is not None:
-            travel = estimate_travel_minutes(previous_place, place)
+            key = (previous_place.id, place.id)
+            if travel_minutes_lookup and key in travel_minutes_lookup:
+                travel = travel_minutes_lookup[key]
+            else:
+                travel = estimate_travel_minutes(previous_place, place)
             busy += travel
             if start < previous_end + travel:
-                issues.append(f"{label}: {place.name} starts too soon; the previous stop needs {travel} min of travel.")
+                earliest = format_minutes(previous_end + travel)
+                prev_end_str = format_minutes(previous_end)
+                issues.append(
+                    f"{label}: {place.name} starts too soon; the previous stop ends at {prev_end_str} and needs {travel} min of travel (earliest start {earliest})."
+                )
         busy += stop.duration_minutes
         previous_end, previous_place = start + stop.duration_minutes, place
         if previous_end > LATEST_END_MINUTES:
@@ -98,7 +115,10 @@ def review_day(day: DayPlan, places: dict[str, Place]) -> list[str]:
 
 
 def review_itinerary(
-    itinerary: ItineraryPlan, places: dict[str, Place], budget_total: float | None = None
+    itinerary: ItineraryPlan,
+    places: dict[str, Place],
+    budget_total: float | None = None,
+    travel_minutes_lookup: Mapping[tuple[str, str], int] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Reviews an entire itinerary plan for day-wise timing, duplicates, and budget limits.
     Returns structured (issues, fix_instructions).
@@ -108,13 +128,13 @@ def review_itinerary(
 
     # 1. Check individual days for timing/capacity issues
     for day in itinerary.days:
-        day_issues = review_day(day, places)
+        day_issues = review_day(day, places, travel_minutes_lookup=travel_minutes_lookup)
         for issue in day_issues:
             issues.append(issue)
             if "ends after 10 PM" in issue or "ends after 22:00" in issue:
                 fix_instructions.append(f"Remove final stop on Day {day.day}")
             elif "starts too soon" in issue:
-                fix_instructions.append(f"Adjust start time or remove overlapping stop on Day {day.day}")
+                fix_instructions.append(f"On Day {day.day}, push start_time to at least the earliest start time shown in the issue, or drop a distant stop")
             elif "busy minutes" in issue or "maximum is" in issue:
                 fix_instructions.append(f"Reduce number of stops on Day {day.day}")
 

@@ -14,7 +14,20 @@ Rules:
 7. interests are short lowercase tags ("tea gardens", "street food"). constraints are hard limits ("vegetarian", "wheelchair access", "travelling with a toddler").
 8. travelers defaults to 1. currency defaults to INR unless another currency is stated.
 
-Return only the JSON object."""
+You MUST use these exact JSON field names (no other names are valid):
+- "origin"            → departure city (string or null)
+- "destination"       → destination city (string or null)
+- "start_date"        → trip start date as YYYY-MM-DD (string or null) — NOT "departure_date", NOT "date"
+- "duration_days"     → number of days (integer or null)
+- "travelers"         → number of people (integer, default 1)
+- "budget_total"      → total budget number (float or null)
+- "currency"          → currency code (string, default "INR")
+- "interests"         → list of lowercase interest tags (list of strings)
+- "constraints"       → list of hard limits (list of strings)
+- "booking_requested" → true only if traveler asked to book (boolean)
+- "booking_confirmed" → true only if traveler explicitly confirmed booking (boolean)
+
+Return a flat JSON object with exactly these fields. Do not nest them inside any wrapper key."""
 
 SAFETY_ADVISOR_PROMPT = """You are the Safety Advisor of a trip-planning system. Code has already scored the risk from official hazard feeds. Your only job is to explain the findings plainly to a traveler.
 

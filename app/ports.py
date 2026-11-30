@@ -26,3 +26,7 @@ class PlacesProvider(Protocol):
 
 class BookingProvider(Protocol):
     async def reserve(self, item: BookingItem) -> Reservation: ...
+
+
+class RouteProvider(Protocol):
+    async def travel_minutes(self, origin: Place, destination: Place) -> int | None: ...

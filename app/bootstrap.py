@@ -9,6 +9,9 @@ from .adapters import (
     GooglePlaces,
     OpenMeteoForecast,
     OpenMeteoGeocoder,
+    OpenStreetMapPlaces,
+    OsrmRouteGeocoder,
+    OsrmRouteRouter,
     SandboxBookingProvider,
     UsgsEarthquakes,
 )
@@ -23,21 +26,48 @@ from .agents.presenter import PresenterAgent
 from .agents.safety import SafetyAgent
 from .agents.weather import WeatherAgent
 from .config import Settings
-from .llm import LLM, OllamaBackend
+from .llm import LLM, GeminiBackend, OllamaBackend
 from .orchestrator import AgentSet, Orchestrator
+from .ports import Geocoder, PlacesProvider, RouteProvider
+
+
+def _build_llm(settings: Settings, http: httpx.AsyncClient) -> LLM:
+    if settings.llm_provider == "gemini" and settings.gemini_api_key:
+        return LLM(GeminiBackend(api_key=settings.gemini_api_key, model=settings.gemini_model))
+    return LLM(OllamaBackend(http, settings.ollama_url, settings.ollama_model))
 
 
 def build_orchestrator(settings: Settings, http: httpx.AsyncClient, clock: Clock = date.today) -> Orchestrator:
-    llm = LLM(OllamaBackend(http, settings.ollama_url, settings.ollama_model))
+    llm = _build_llm(settings, http)
+
+    open_meteo_geo = OpenMeteoGeocoder(http)
+    geocoder: Geocoder = (
+        OsrmRouteGeocoder(http, settings.osrmroute_api_key, settings.osrmroute_base_url, fallback=open_meteo_geo)
+        if settings.osrmroute_api_key
+        else open_meteo_geo
+    )
+
+    places_provider: PlacesProvider = (
+        GooglePlaces(http, settings.google_places_key)
+        if settings.google_places_key
+        else OpenStreetMapPlaces(http)
+    )
+
+    router: RouteProvider | None = (
+        OsrmRouteRouter(http, settings.osrmroute_api_key, settings.osrmroute_base_url)
+        if settings.osrmroute_api_key
+        else None
+    )
+
     return Orchestrator(
         AgentSet(
             intake=IntakeAgent(llm, clock),
-            locate=LocateAgent(OpenMeteoGeocoder(http)),
+            locate=LocateAgent(geocoder),
             safety=SafetyAgent([UsgsEarthquakes(http), GdacsEvents(http)], llm),
             weather=WeatherAgent(OpenMeteoForecast(http), clock),
-            places=PlacesAgent(GooglePlaces(http, settings.google_places_key)),
+            places=PlacesAgent(places_provider),
             itinerary=ItineraryAgent(llm),
-            critic=CriticAgent(),
+            critic=CriticAgent(router=router),
             booking=BookingAgent(SandboxBookingProvider()),
             presenter=PresenterAgent(llm),
         )

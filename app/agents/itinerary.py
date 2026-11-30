@@ -28,7 +28,7 @@ class ItineraryAgent:
         clusters = cluster_by_day(state.places, day_capacities(requested_days))
         if len(clusters) < requested_days:
             state.warn(f"Only enough well-rated places were found for {len(clusters)} of {requested_days} days.")
-        payload = {
+        payload: dict[str, object] = {
             "days": [
                 {"day": number, "places": [place.model_dump(exclude={"address"}) for place in cluster]}
                 for number, cluster in enumerate(clusters, start=1)
@@ -37,6 +37,9 @@ class ItineraryAgent:
             **state.request.model_dump(mode="json", include={"interests", "constraints"}),
             "review_issues": state.review_issues,
         }
+        if state.review_issues and state.itinerary is not None:
+            payload["current_itinerary"] = state.itinerary.model_dump(mode="json")
+            payload["fix_instructions"] = state.fix_instructions
         known_ids = {place.id for cluster in clusters for place in cluster}
         state.itinerary = await self._llm.structured(
             ITINERARY_PROMPT,
