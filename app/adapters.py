@@ -198,13 +198,16 @@ class UsgsEarthquakes:
 
 
 class GdacsEvents:
-    """Cyclones, floods, volcanoes and wildfires from GDACS (GeoJSON event list, no API key)."""
+    """Cyclones, floods, volcanoes and wildfires from GDACS (GeoJSON event list, no API key).
+
+    Handles 204 No Content (empty window) and both Point and Polygon geometries.
+    """
 
     name = "GDACS"
     _URL = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH"
     _RADIUS_KM = 500
-    _LOOKBACK_DAYS = 7
-    _KINDS = {"TC": "tropical cyclone", "FL": "flood", "VO": "volcano", "WF": "wildfire"}
+    _LOOKBACK_DAYS = 14  # extended to 14 days for more coverage
+    _KINDS = {"TC": "tropical cyclone", "FL": "flood", "VO": "volcano", "WF": "wildfire", "EQ": "earthquake"}
 
     def __init__(self, http: httpx.AsyncClient) -> None:
         self._http = http
@@ -216,16 +219,50 @@ class GdacsEvents:
             "fromdate": (today - timedelta(days=self._LOOKBACK_DAYS)).isoformat(),
             "todate": today.isoformat(),
         }
-        data = await request_json(self._http, "GET", self._URL, params=params, timeout=10.0)
+        try:
+            resp = await self._http.get(self._URL, params=params, timeout=10.0)
+        except httpx.HTTPError as exc:
+            raise RetryableError(f"GDACS request failed: {exc}") from exc
+        if resp.status_code == 204:
+            return []  # empty window — not an error
+        try:
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            raise RetryableError(f"GDACS response error: {exc}") from exc
         alerts = (self._to_alert(feature, geo) for feature in data.get("features", []))
         return [alert for alert in alerts if alert is not None]
+
+    def _centroid(self, geometry: dict[str, Any]) -> tuple[float, float] | None:
+        """Return (lat, lon) centroid for Point or Polygon geometries."""
+        gtype = geometry.get("type")
+        coords = geometry.get("coordinates")
+        if not coords:
+            return None
+        if gtype == "Point":
+            lon, lat = coords[:2]
+            return float(lat), float(lon)
+        if gtype == "Polygon":
+            ring = coords[0]
+            lon = sum(c[0] for c in ring) / len(ring)
+            lat = sum(c[1] for c in ring) / len(ring)
+            return float(lat), float(lon)
+        if gtype == "MultiPolygon":
+            ring = coords[0][0]
+            lon = sum(c[0] for c in ring) / len(ring)
+            lat = sum(c[1] for c in ring) / len(ring)
+            return float(lat), float(lon)
+        return None
 
     def _to_alert(self, feature: dict[str, Any], geo: GeoPoint) -> Alert | None:
         props, geometry = feature.get("properties", {}), feature.get("geometry", {})
         level = str(props.get("alertlevel", "")).lower()
-        if geometry.get("type") != "Point" or level not in ("green", "orange", "red"):
+        if level not in ("green", "orange", "red"):
             return None
-        lon, lat = geometry["coordinates"][:2]
+        centroid = self._centroid(geometry)
+        if centroid is None:
+            return None
+        lat, lon = centroid
         if haversine_km(geo.latitude, geo.longitude, lat, lon) > self._RADIUS_KM:
             return None
         kind = self._KINDS.get(props.get("eventtype"), "hazard")
@@ -234,6 +271,231 @@ class GdacsEvents:
             description=f"{level.title()} alert {kind}: {props.get('name') or props.get('description', '')}".strip(),
             issued_at=_parse_datetime(props.get("fromdate")), url=(props.get("url") or {}).get("report"),
         )
+
+
+class NasaEonetHazards:
+    """Real-time natural hazards from NASA EONET v3 (wildfires, volcanoes, severe storms, sea/lake ice).
+
+    Free API, no key required. Covers events globally with geometry coordinates.
+    """
+
+    name = "NASA-EONET"
+    _URL = "https://eonet.gsfc.nasa.gov/api/v3/events"
+    _RADIUS_KM = 400
+    _LOOKBACK_DAYS = 14
+    _CATEGORY_TO_KIND = {
+        "wildfires": "wildfire",
+        "volcanoes": "volcano",
+        "severeStorms": "severe storm",
+        "floods": "flood",
+        "earthquakes": "earthquake",
+        "landslides": "landslide",
+        "drought": "drought",
+        "dustHaze": "dust/haze",
+        "manmade": "manmade hazard",
+        "seaLakeIce": "ice hazard",
+        "snow": "snow hazard",
+        "temperatureExtremes": "extreme temperature",
+    }
+
+    def __init__(self, http: httpx.AsyncClient) -> None:
+        self._http = http
+
+    async def fetch(self, geo: GeoPoint) -> list[Alert]:
+        since = (datetime.now(UTC) - timedelta(days=self._LOOKBACK_DAYS)).date().isoformat()
+        params = {"status": "open,closed", "start": since, "limit": 200}
+        try:
+            resp = await self._http.get(self._URL, params=params, timeout=12.0)
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RetryableError(f"NASA EONET request failed: {exc}") from exc
+        alerts: list[Alert] = []
+        for event in data.get("events", []):
+            alert = self._to_alert(event, geo)
+            if alert is not None:
+                alerts.append(alert)
+        return alerts
+
+    def _to_alert(self, event: dict[str, Any], geo: GeoPoint) -> Alert | None:
+        geometries = event.get("geometry", [])
+        if not geometries:
+            return None
+        # Use the most recent geometry entry
+        geom = geometries[-1]
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        if not coords:
+            return None
+        try:
+            if gtype == "Point":
+                lon, lat = float(coords[0]), float(coords[1])
+            elif gtype == "Polygon":
+                ring = coords[0]
+                lon = sum(c[0] for c in ring) / len(ring)
+                lat = sum(c[1] for c in ring) / len(ring)
+            else:
+                return None
+        except (TypeError, IndexError):
+            return None
+        if haversine_km(geo.latitude, geo.longitude, lat, lon) > self._RADIUS_KM:
+            return None
+
+        cats = event.get("categories", [])
+        cat_id = cats[0].get("id", "") if cats else ""
+        kind = self._CATEGORY_TO_KIND.get(cat_id, "natural hazard")
+
+        # NASA EONET severity heuristic: "open" active events are more severe
+        is_active = event.get("closed") is None
+        magnitude = geom.get("magnitudeValue")
+        severity: Severity
+        if is_active and cat_id in ("wildfires", "severeStorms", "volcanoes"):
+            severity = "red"
+        elif is_active:
+            severity = "orange"
+        else:
+            severity = "green"
+
+        title = event.get("title", "Natural hazard event")
+        mag_str = f" (magnitude {magnitude})" if magnitude else ""
+        issued_at = _parse_datetime(geom.get("date"))
+        url = event.get("sources", [{}])[0].get("url") if event.get("sources") else None
+        return Alert(
+            kind=kind, severity=severity, source="NASA-EONET",  # type: ignore[arg-type]
+            description=f"{title}{mag_str} — {kind} detected near destination",
+            issued_at=issued_at, url=url,
+        )
+
+
+class OpenMeteoSevereWeather:
+    """Severe weather alerts derived from Open-Meteo hourly forecasts (high winds, heavy rain, extreme temps).
+
+    Uses the same API as the weather agent but with hourly resolution and much tighter thresholds.
+    No API key required.
+    """
+
+    name = "Open-Meteo-Severe"
+    _URL = "https://api.open-meteo.com/v1/forecast"
+    _HOURLY = "wind_speed_10m,precipitation,temperature_2m,weathercode"
+    _WIND_RED_KMH = 80.0      # storm / dangerous driving
+    _WIND_ORANGE_KMH = 50.0   # strong wind warning
+    _PRECIP_RED_MM = 25.0     # extreme rain per hour
+    _PRECIP_ORANGE_MM = 10.0  # heavy rain per hour
+    _TEMP_HIGH_RED = 42.0     # dangerous heat
+    _TEMP_HIGH_ORANGE = 38.0
+    _TEMP_LOW_RED = -15.0     # dangerous cold
+    _TEMP_LOW_ORANGE = -5.0
+    # WMO codes for severe weather: thunderstorms (95-99), heavy snow (75-77), freezing rain (66-67)
+    _SEVERE_CODES = {95, 96, 97, 98, 99, 75, 76, 77, 66, 67}
+    _LOOKFORWARD_DAYS = 7
+
+    def __init__(self, http: httpx.AsyncClient) -> None:
+        self._http = http
+
+    async def fetch(self, geo: GeoPoint) -> list[Alert]:
+        params = {
+            "latitude": geo.latitude,
+            "longitude": geo.longitude,
+            "hourly": self._HOURLY,
+            "forecast_days": self._LOOKFORWARD_DAYS,
+            "timezone": "auto",
+        }
+        try:
+            resp = await self._http.get(self._URL, params=params, timeout=10.0)
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RetryableError(f"Open-Meteo severe weather request failed: {exc}") from exc
+
+        hourly = data.get("hourly", {})
+        times = hourly.get("time", [])
+        winds = hourly.get("wind_speed_10m", [])
+        precips = hourly.get("precipitation", [])
+        temps = hourly.get("temperature_2m", [])
+        codes = hourly.get("weathercode", [])
+
+        alerts: list[Alert] = []
+        seen: set[str] = set()
+
+        for i, ts in enumerate(times):
+            issued = _parse_datetime(ts)
+
+            wind = winds[i] if i < len(winds) else None
+            if wind is not None:
+                if wind >= self._WIND_RED_KMH and "wind-red" not in seen:
+                    alerts.append(Alert(
+                        kind="severe wind", severity="red", source="Open-Meteo-Severe",
+                        description=f"Dangerous wind speed forecast: {wind:.0f} km/h",
+                        issued_at=issued,
+                    ))
+                    seen.add("wind-red")
+                elif wind >= self._WIND_ORANGE_KMH and "wind-orange" not in seen:
+                    alerts.append(Alert(
+                        kind="strong wind", severity="orange", source="Open-Meteo-Severe",
+                        description=f"Strong wind forecast: {wind:.0f} km/h",
+                        issued_at=issued,
+                    ))
+                    seen.add("wind-orange")
+
+            precip = precips[i] if i < len(precips) else None
+            if precip is not None:
+                if precip >= self._PRECIP_RED_MM and "precip-red" not in seen:
+                    alerts.append(Alert(
+                        kind="extreme rain", severity="red", source="Open-Meteo-Severe",
+                        description=f"Extreme hourly precipitation forecast: {precip:.1f} mm/h",
+                        issued_at=issued,
+                    ))
+                    seen.add("precip-red")
+                elif precip >= self._PRECIP_ORANGE_MM and "precip-orange" not in seen:
+                    alerts.append(Alert(
+                        kind="heavy rain", severity="orange", source="Open-Meteo-Severe",
+                        description=f"Heavy hourly precipitation forecast: {precip:.1f} mm/h",
+                        issued_at=issued,
+                    ))
+                    seen.add("precip-orange")
+
+            temp = temps[i] if i < len(temps) else None
+            if temp is not None:
+                if temp >= self._TEMP_HIGH_RED and "heat-red" not in seen:
+                    alerts.append(Alert(
+                        kind="extreme heat", severity="red", source="Open-Meteo-Severe",
+                        description=f"Dangerous heat forecast: {temp:.1f}°C",
+                        issued_at=issued,
+                    ))
+                    seen.add("heat-red")
+                elif temp >= self._TEMP_HIGH_ORANGE and "heat-orange" not in seen:
+                    alerts.append(Alert(
+                        kind="heat warning", severity="orange", source="Open-Meteo-Severe",
+                        description=f"Extreme heat forecast: {temp:.1f}°C",
+                        issued_at=issued,
+                    ))
+                    seen.add("heat-orange")
+                elif temp <= self._TEMP_LOW_RED and "cold-red" not in seen:
+                    alerts.append(Alert(
+                        kind="extreme cold", severity="red", source="Open-Meteo-Severe",
+                        description=f"Dangerous cold forecast: {temp:.1f}°C",
+                        issued_at=issued,
+                    ))
+                    seen.add("cold-red")
+                elif temp <= self._TEMP_LOW_ORANGE and "cold-orange" not in seen:
+                    alerts.append(Alert(
+                        kind="cold warning", severity="orange", source="Open-Meteo-Severe",
+                        description=f"Severe cold forecast: {temp:.1f}°C",
+                        issued_at=issued,
+                    ))
+                    seen.add("cold-orange")
+
+            code = codes[i] if i < len(codes) else None
+            if code is not None and int(code) in self._SEVERE_CODES and "weather-code" not in seen:
+                desc = describe_weather_code(int(code))
+                alerts.append(Alert(
+                    kind="severe weather", severity="orange", source="Open-Meteo-Severe",
+                    description=f"Severe weather forecast: {desc}",
+                    issued_at=issued,
+                ))
+                seen.add("weather-code")
+
+        return alerts
 
 
 class GooglePlaces:

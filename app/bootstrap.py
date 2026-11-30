@@ -7,8 +7,10 @@ import httpx
 from .adapters import (
     GdacsEvents,
     GooglePlaces,
+    NasaEonetHazards,
     OpenMeteoForecast,
     OpenMeteoGeocoder,
+    OpenMeteoSevereWeather,
     OpenStreetMapPlaces,
     OsrmRouteGeocoder,
     OsrmRouteRouter,
@@ -63,7 +65,15 @@ def build_orchestrator(settings: Settings, http: httpx.AsyncClient, clock: Clock
         AgentSet(
             intake=IntakeAgent(llm, clock),
             locate=LocateAgent(geocoder),
-            safety=SafetyAgent([UsgsEarthquakes(http), GdacsEvents(http)], llm),
+            safety=SafetyAgent(
+                [
+                    UsgsEarthquakes(http),
+                    GdacsEvents(http),
+                    NasaEonetHazards(http),
+                    OpenMeteoSevereWeather(http),
+                ],
+                llm,
+            ),
             weather=WeatherAgent(OpenMeteoForecast(http), clock),
             places=PlacesAgent(places_provider),
             itinerary=ItineraryAgent(llm),
