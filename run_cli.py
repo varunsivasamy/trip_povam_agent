@@ -21,7 +21,7 @@ import httpx
 
 from app.bootstrap import build_orchestrator
 from app.config import Settings
-from app.models import TripState
+from app.models import Stage, TripState
 
 
 def show(state: TripState) -> None:
@@ -75,6 +75,34 @@ def show(state: TripState) -> None:
                 if stop.note:
                     print(f"               {stop.note}")
 
+    if state.route_plan:
+        rp = state.route_plan
+        print(f"\n🗺️  Live Maps & Fastest Routes ({rp.provider}):")
+        if rp.origin_to_destination:
+            o2d = rp.origin_to_destination
+            print(
+                f"    🚗 Transit ({rp.profile}): {o2d.distance_km} km, ~{o2d.duration_minutes} min "
+                f"via {o2d.road_summary} [FASTEST]"
+            )
+            for alt in rp.origin_alternatives[1:]:
+                print(
+                    f"       • {alt.label}: {alt.distance_km} km, ~{alt.duration_minutes} min "
+                    f"via {alt.road_summary}"
+                )
+            if rp.origin_live_map_url:
+                print(f"       🔗 Live Map: {rp.origin_live_map_url}")
+        for dr in rp.daily_routes:
+            saved_txt = f"  ⚡ Saved {dr.time_saved_minutes} min via optimized order!" if dr.optimized_order_applied else ""
+            roads = ", ".join(dict.fromkeys(dr.road_summaries)) if dr.road_summaries else "Local route"
+            print(
+                f"    Day {dr.day}: {dr.total_distance_km} km, ~{dr.total_duration_minutes} min "
+                f"({roads}){saved_txt}"
+            )
+            if dr.live_map_url:
+                print(f"       🔗 Live Map: {dr.live_map_url}")
+        if rp.summary:
+            print(f"    Summary: {rp.summary}")
+
     if state.reservations:
         print(f"\n🎫  Reservations ({len(state.reservations)}):")
         for r in state.reservations:
@@ -111,7 +139,7 @@ async def main() -> None:
         else "Open-Meteo Geocoding"
     )
     route_desc = (
-        "OSRMRoute driving durations"
+        "OSRMRoute live maps + fastest route finder"
         if settings.osrmroute_api_key
         else "Haversine estimate"
     )
@@ -160,6 +188,8 @@ async def main() -> None:
 
             print("\n⏳  Running agents...\n")
             state.add_user_message(user_input)
+            if state.stage == Stage.INTAKE:
+                state.stage = Stage.DISCOVERY
 
             try:
                 state = await orchestrator.run(state)

@@ -25,6 +25,11 @@ class AgentSet:
     critic: Agent
     booking: Agent
     presenter: Agent
+    # 3 Consolidated Higher-Order Agents + Maps & Route Finder
+    discovery: Agent | None = None
+    planning_validation: Agent | None = None
+    route_finder: Agent | None = None
+    approval_booking: Agent | None = None
 
     @property
     def parser(self) -> Agent:
@@ -48,6 +53,14 @@ def decide_next_step(state: TripState) -> str:
     Returns one of: 'parse', 'geocode', 'safety', 'weather', 'places', 'plan', 'validate', 'repair', 'done'.
     """
     if state.stage in _TERMINAL:
+        return "done"
+    if state.stage == Stage.DISCOVERY:
+        return "discovery"
+    if state.stage == Stage.PLANNING_VALIDATION:
+        return "planning_validation"
+    if state.stage == Stage.ROUTE_FINDING:
+        return "route_finding"
+    if state.stage == Stage.APPROVAL_BOOKING:
         return "done"
     if state.stage == Stage.INTAKE:
         return "parse"
@@ -82,6 +95,13 @@ class Orchestrator:
         self._max_attempts = max_attempts
         self._max_review_rounds = max_review_rounds
         self._handlers: dict[Stage, Callable[[TripState], Awaitable[None]]] = {
+            # Consolidated High-Level Stages (with Maps & Route Finder)
+            Stage.DISCOVERY: self._stage_discovery,
+            Stage.PLANNING_VALIDATION: self._stage_planning_validation,
+            Stage.ROUTE_FINDING: self._stage_route_finding,
+            Stage.APPROVAL_BOOKING: self._stage_approval_booking,
+
+            # Granular stages for backward-compatibility
             Stage.INTAKE: self._intake,
             Stage.LOCATE: self._locate,
             Stage.ASSESS: self._assess,
@@ -130,6 +150,60 @@ class Orchestrator:
         except RetryableError:
             state.warn(f"The {agent.name} step was unavailable, so the plan continues without it.")
 
+    # ==================== 3 Consolidated Stage Handlers ====================
+    async def _stage_discovery(self, state: TripState) -> None:
+        """Stage 1: Discovery (Intake + Locate + Safety + Weather + Places)."""
+        if self._agents.discovery is not None:
+            await self._run(self._agents.discovery, state)
+        else:
+            await self._intake(state)
+            await self._locate(state)
+            await self._assess(state)
+            if not state.blocked_by_safety:
+                await self._search(state)
+
+        if state.blocked_by_safety:
+            state.stage = Stage.APPROVAL_BOOKING if self._agents.approval_booking is not None else Stage.PRESENT
+        else:
+            state.stage = Stage.PLANNING_VALIDATION if self._agents.planning_validation is not None else Stage.ITINERARY
+
+    async def _stage_planning_validation(self, state: TripState) -> None:
+        """Stage 2: Planning & Validation (RouteFinder + Planner + Critic with self-repair inside one agent)."""
+        if self._agents.planning_validation is not None:
+            await self._run(self._agents.planning_validation, state)
+            state.stage = Stage.APPROVAL_BOOKING if self._agents.approval_booking is not None else Stage.BOOKING
+        else:
+            await self._itinerary(state)
+            await self._review(state)
+            if self._agents.route_finder is not None:
+                state.stage = Stage.ROUTE_FINDING
+            else:
+                state.stage = Stage.APPROVAL_BOOKING if self._agents.approval_booking is not None else Stage.BOOKING
+
+    async def _stage_route_finding(self, state: TripState) -> None:
+        """Maps & Route Finder stage: checks live maps, compares alternatives, and optimizes stop order."""
+        if self._agents.route_finder is not None:
+            await self._run_optional(self._agents.route_finder, state)
+        if self._agents.approval_booking is not None and any(
+            t.stage in (Stage.DISCOVERY, Stage.PLANNING_VALIDATION) for t in state.execution_trace
+        ):
+            state.stage = Stage.APPROVAL_BOOKING
+        else:
+            state.stage = Stage.BOOKING
+
+    async def _stage_approval_booking(self, state: TripState) -> None:
+        """Stage 3: Approval & Booking (Present first, ask human for confirmation, then book upon approval)."""
+        if self._agents.approval_booking is not None:
+            await self._run(self._agents.approval_booking, state)
+            if state.stage != Stage.NEEDS_INPUT:
+                state.stage = Stage.DONE
+        else:
+            await self._booking(state)
+            if state.stage != Stage.NEEDS_INPUT:
+                await self._present(state)
+                state.stage = Stage.DONE
+
+    # ==================== Granular Stage Handlers ====================
     async def _intake(self, state: TripState) -> None:
         await self._run(self._agents.intake, state)
         state.stage = Stage.LOCATE
@@ -161,7 +235,7 @@ class Orchestrator:
             return
         if state.review_issues:
             state.warn("Some timing issues remain in the plan: " + " ".join(state.review_issues))
-        state.stage = Stage.BOOKING
+        state.stage = Stage.ROUTE_FINDING if self._agents.route_finder is not None else Stage.BOOKING
 
     async def _booking(self, state: TripState) -> None:
         if state.request.booking_requested:
@@ -211,6 +285,62 @@ class Orchestrator:
     async def repair_itinerary(self, state: TripState) -> None:
         await self._itinerary(state)
 
+    async def find_routes(self, state: TripState) -> None:
+        await self._stage_route_finding(state)
+
+    # Consolidated Pipeline Execution
+    async def run_3_agents(self, state: TripState) -> TripState:
+        """Run the consolidated agent loop with Maps & Route Finder:
+
+        1. DiscoveryAgent (Intake + Locate + Safety + Weather + Places)
+        2. PlanningValidationAgent (Planner + Critic with self-repair)
+        3. RouteFinderAgent (Live OSRM maps, fastest route selection & stop optimization)
+        4. ApprovalBookingAgent (Presenter + Human Approval Gate + Booker)
+        """
+        # Agent 1: Discovery
+        if self._agents.discovery is not None:
+            await self._agents.discovery.run(state)
+        else:
+            await self._intake(state)
+            await self._locate(state)
+            await self._assess(state)
+            if not state.blocked_by_safety:
+                await self._search(state)
+
+        if state.blocked_by_safety:
+            state.stage = Stage.PRESENT
+            if self._agents.approval_booking is not None:
+                await self._agents.approval_booking.run(state)
+            else:
+                await self._present(state)
+            state.stage = Stage.DONE
+            return state
+
+        # Agent 2: Planning & Validation (RouteFinder + Planner + Critic with real OSRM validation & self-repair)
+        if self._agents.planning_validation is not None:
+            await self._agents.planning_validation.run(state)
+        else:
+            await self._itinerary(state)
+            await self._review(state)
+            if self._agents.route_finder is not None:
+                await self._run_optional(self._agents.route_finder, state)
+
+        # Agent 3: Approval & Booking (Present first with live maps, ask human for confirmation, then book upon approval)
+        if self._agents.approval_booking is not None:
+            try:
+                await self._agents.approval_booking.run(state)
+                state.stage = Stage.DONE
+            except NeedsInput as need:
+                state.ask(need.question)
+                state.stage = Stage.NEEDS_INPUT
+        else:
+            await self._booking(state)
+            if state.stage != Stage.NEEDS_INPUT:
+                await self._present(state)
+                state.stage = Stage.DONE
+
+        return state
+
 
 async def run_agent_loop(orchestrator: Orchestrator, state: TripState) -> ItineraryPlan | None:
     """Simple agent loop implementing the stage machine iteration."""
@@ -241,6 +371,15 @@ async def run_agent_loop(orchestrator: Orchestrator, state: TripState) -> Itiner
 
         elif current_step == "repair":
             await orchestrator.repair_itinerary(state)
+
+        elif current_step == "route_finding":
+            await orchestrator.find_routes(state)
+
+        elif current_step == "discovery":
+            await orchestrator._stage_discovery(state)
+
+        elif current_step == "planning_validation":
+            await orchestrator._stage_planning_validation(state)
 
         elif current_step == "done":
             finished = True

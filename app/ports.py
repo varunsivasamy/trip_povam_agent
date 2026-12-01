@@ -1,7 +1,8 @@
 """Interfaces the agents depend on. Adapters implement them; tests fake them."""
 
+from collections.abc import Sequence
 from datetime import date
-from typing import Protocol
+from typing import Any, Protocol
 
 from .models import Alert, BookingItem, DailyWeather, GeoPoint, Place, Reservation
 
@@ -30,3 +31,21 @@ class BookingProvider(Protocol):
 
 class RouteProvider(Protocol):
     async def travel_minutes(self, origin: Place, destination: Place) -> int | None: ...
+
+
+class MapsRouteProvider(RouteProvider, Protocol):
+    async def find_routes(
+        self,
+        waypoints: Sequence[tuple[float, float]],
+        *,
+        profile: str = "driving",
+        alternatives: bool = True,
+        steps: bool = True,
+    ) -> dict[str, Any] | None: ...
+
+    async def duration_matrix(
+        self,
+        waypoints: Sequence[tuple[float, float]],
+        *,
+        profile: str = "driving",
+    ) -> list[list[float]] | None: ...

@@ -50,7 +50,7 @@ Rules:
 1. Use only place_ids from the input, copied exactly. Use each place at most once. Keep each place on its own day unless a review issue forces a move.
 2. Number days 1..N in order, one entry per input day.
 3. Order stops to avoid backtracking. Put outdoor places in the drier, cooler part of the day when the weather says so, and place restaurants around meal times.
-4. Every stop has a start_time in 24-hour HH:MM between 08:00 and 21:00 and a realistic duration_minutes (30 to 180). Leave real gaps for travel: about 10 minutes plus 3 minutes per kilometre.
+4. Every stop has a start_time in 24-hour HH:MM between 08:00 and 21:00 and a realistic duration_minutes (30 to 180). Leave real gaps for travel: about 10 minutes plus 3 minutes per kilometre. If "recommended_leg_travel" is provided for a day, follow that optimized stop order and leave at least "recommended_gap_minutes" between consecutive stops.
 5. Never invent places, restaurants, prices or opening hours. You may drop a stop if the day would be overpacked.
 6. If review_issues is not empty, fix every issue listed.
 7. theme is 3 to 6 words. note is one practical sentence with no marketing language, and may mention how the traveler's interests or constraints apply.
@@ -64,6 +64,7 @@ Rules:
 2. Start with the safety status in one or two lines, before anything else. Name the source of each alert. If unverified_sources is not empty, say the safety check was incomplete.
 3. If safety.recommendation is "avoid", do not present an itinerary. Explain why, offer the listed alternatives, and ask which the traveler prefers.
 4. Otherwise present the plan day by day: theme, then each stop with its time, name and rating with review count. Label a place with fewer than 50 reviews "few reviews". Add the day's weather when available; if the weather list is empty, say the forecast is not available yet.
-5. Add a short "Things to know" section from the warnings.
-6. Reservations: list each with its reference and status, and say plainly that a "sandbox" status means nothing was actually purchased. If booking_requested is true but there are no reservations, say booking did not complete. If the traveler did not ask to book, end with one line offering to book, and never imply anything is booked.
-7. Use concise Markdown. No emojis, no filler, no invented enthusiasm."""
+5. Maps & Fastest Routes: when route_plan is present, add a short section summarizing the fastest origin-to-destination route (if present), daily driving distance/time, any time saved from route optimization, and include the exact clickable live_map_url links from route_plan.
+6. Add a short "Things to know" section from the warnings.
+7. Reservations: list each with its reference and status, and say plainly that a "sandbox" status means nothing was actually purchased. If booking_requested is true but there are no reservations, say booking did not complete. If the traveler did not ask to book, end with one line offering to book, and never imply anything is booked.
+8. Use concise Markdown. No emojis, no filler, no invented enthusiasm."""

@@ -3,101 +3,104 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Pydantic v2](https://img.shields.io/badge/Pydantic-v2.9+-E92063.svg?logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
-[![Tests](https://img.shields.io/badge/tests-35%20passed-brightgreen.svg)]()
-[![Architecture](https://img.shields.io/badge/Pattern-State--Graph%20%7C%20HITL-orange.svg)]()
+[![Tests](https://img.shields.io/badge/tests-40%20passed-brightgreen.svg)]()
+[![Architecture](https://img.shields.io/badge/Pattern-3--Agent%20State--Graph%20%7C%20HITL-orange.svg)]()
 
-> **A production-ready, stateful multi-agent trip planning engine.** Combines deterministic spatial math, safety gates, structured LLM self-repair, human-in-the-loop booking checkpoints, and an automated evaluation framework.
+> **A real-time, stateful multi-agent trip planning engine.** Integrates live disaster & severe-weather feeds, OpenStreetMap POI discovery, OSRMRoute live road routing & fastest-route optimization, deterministic schedule criticism, human-in-the-loop booking confirmation, and local/cloud LLMs.
 
 ---
 
 ## 📖 Overview
 
-Planning a trip with standard LLM prompts often leads to hallucinations: overlapping schedules, impossible travel distances, invented attractions, or premature financial bookings.
+Planning a trip with standard LLM prompts often leads to hallucinations: overlapping schedules, impossible travel times, invented attractions, ignored disasters, or premature bookings.
 
-**Trip Planner** solves this by adopting a **defensive, state-graph multi-agent architecture**. It separates free-form language understanding from pure mathematical planning, validates every schedule through deterministic arithmetic criticism, and enforces a mandatory **Human-in-the-Loop (HITL)** approval gate before taking real-world booking actions.
+**Trip Planner** solves this with an orchestrated **3-Agent Consolidated State-Machine Architecture** (with full granular stage backward-compatibility). It separates natural-language reasoning from real-time geospatial/hazard APIs, uses live OSRM road duration matrices to help the Planner satisfy the Critic, presents live clickable OpenStreetMap routes before asking for confirmation, and enforces a mandatory **Human-in-the-Loop (HITL)** gate before any reservation is held.
 
 ---
 
-## ✨ What Makes It Unique?
+## ✨ Key Features
 
-### 1. 🛡️ Deterministic Criticism (Zero LLM Self-Grading)
-* **The Problem**: LLMs are notoriously bad at grading their own work and will happily approve an itinerary where a traveler teleports across a city in 0 minutes.
-* **Our Solution**: The **Critic Agent** runs **pure Python arithmetic**:
-  - **Haversine Distance**: Calculates real travel distance between stops.
-  - **Transit Speed & Overhead**: Enforces $20\text{ km/h}$ city speed plus a mandatory $10\text{ min}$ transfer overhead.
-  - **Curfew & Working Limits**: Rejects schedules that end after 22:00 (10 PM) or exceed $600\text{ min}$ (10 hours) of daily activity.
-  - **Daily Stop Capacity**: Caps stops at 4 for full days and 2 for arrival/departure edge days.
+### 1. 🗺️ Live Maps Integration & Fastest Route Finder (`RouteFinderAgent`)
+* **Embedded Inside Planning & Validation**: Runs before and alongside the Planner inside [`PlanningValidationAgent`](app/agents/planning_validation.py) so itineraries satisfy road physics from the start.
+* **Stop-Order Optimization**: Queries live **OSRMRoute** road duration matrices (`/api/v1/osrm/table/v1/driving/...`) to find the fastest stop sequence per day and passes exact `recommended_leg_travel` gaps (`driving_minutes + TRAVEL_OVERHEAD_MINUTES`) to the Planner.
+* **Route Alternatives & Live Map Links**: Compares origin-to-destination highway alternatives (`alternatives=true`), extracts road summaries and turn-by-turn highlights (`steps=true`), reports minutes saved, and generates clickable **OpenStreetMap live directions URLs** (`openstreetmap.org/directions`).
+* **Off-Road Resilience**: Automatically switches to pairwise leg routing (and trail/off-road estimates only for disconnected park/trail points) if a remote POI returns OSRM `422 NoNearbyRoad`.
 
-### 2. 🤝 Human-in-the-Loop (HITL) Booking Safety
-* Inspired by the LangGraph Human-in-the-Loop architecture, financial and irreversible operations are never executed autonomously.
-* When the user requests a booking, the system generates and validates the entire itinerary first, then **pauses execution in `Stage.NEEDS_INPUT`**.
-* The traveler must explicitly approve the plan:
-  - **Via Chat**: *"Yes, proceed with booking"* / *"No, don't book"*.
+### 2. 🌋 Multi-Source Real-Time Disaster & Safety Gate (`SafetyAgent`)
+* Queries **4 live hazard sources in parallel** (no fake hazard fallbacks):
+  - **USGS Earthquakes**: Seismic activity ($M \ge 5.0$ within radius).
+  - **GDACS**: Cyclones, floods, volcanoes, and wildfires (with `204` empty-window handling and `Polygon`/`MultiPolygon` centroid support).
+  - **NASA EONET v3**: Active global wildfires, severe storms, landslides, volcanoes, and ice hazards within 400 km.
+  - **Open-Meteo Severe Weather**: Hourly scans for dangerous winds ($\ge 50\text{ km/h}$), torrential rain ($\ge 10\text{ mm/h}$), extreme heat/cold, and severe WMO codes.
+* **Safety Gate**: Automatically halts downstream planning (`Stage.PRESENT` / `Stage.DONE`) when the risk recommendation is `"avoid"`.
+
+### 3. 🛡️ Real-Road Critic & Internal Self-Repair (`CriticAgent`)
+* **Zero LLM Self-Grading**: Validates every itinerary deterministically against real **OSRMRoute** driving durations (or Haversine fallback when unconfigured).
+* Enforces `22:00` curfew, `600 min` daily busy limit, max stops per day (`4` full days, `2` arrival/departure edge days), zero duplicate places, and budget limits.
+* Automatically computes the exact earliest valid start time in `fix_instructions` and triggers up to 2 repair rounds inside `PlanningValidationAgent`.
+
+### 4. 🤝 Present-First Human-in-the-Loop (HITL) Booking (`ApprovalBookingAgent`)
+* Generates and displays the **full formatted itinerary, safety report, weather forecast, and live OpenStreetMap links first**, then pauses in `Stage.NEEDS_INPUT`.
+* Never commits a reservation until the traveler explicitly approves:
+  - **Via CLI / Chat**: *"Yes, confirm"* / *"No, don't book"*.
   - **Via REST API**: `POST /trips/{trip_id}/confirm-booking` with `{"confirm": true}`.
-* Only upon explicit approval does the **Booking Agent** execute the reservations (with `attempts=1` to prevent duplicate charges).
+* Uses [`SandboxBookingProvider`](app/adapters.py) by default so no real money is ever moved during testing.
 
-### 3. 📊 Built-In LLM Evaluation Framework
-* Implements the **LLM Application Evaluation Rubric** (inspired by the [`llm-evaluation`](https://github.com/wshobson/agents) skill):
-  - **Constraint Satisfaction Score**: Percentage of days passing arithmetic feasibility checks ($1.0 = 100\%$).
-  - **Interest Coverage Score**: Quantifies how well user interests match scheduled activity notes and themes.
-  - **Safety Adherence Score**: Verifies risk thresholds and ensures high-hazard regions halt the pipeline.
-  - **Coherence Score**: Checks sequential day numbering ($1 \dots N$) and guarantees zero duplicate places.
-  - **LLM-as-a-Judge**: Evaluates Accuracy, Coherence, Relevance, Fluency, and Safety on a 1–5 rubric.
-  - Queryable anytime via `GET /trips/{trip_id}/evaluate`.
-
-### 4. 🔄 In-Flight Self-Repair Protocol
-* If an agent emits invalid JSON or violates domain constraints (e.g., a start date in the past or unknown place IDs), the raw error is automatically fed back to the LLM for a **1-step self-repair attempt** before raising an error.
-
-### 5. 🎯 Bayesian Place Scoring & Spatial Clustering
-* **Bayesian Rating**: Uses a prior mean rating ($4.2$) and confidence threshold ($200\text{ reviews}$) so a $5.0$-star spot with 10 reviews cannot beat a $4.8$-star landmark with 4,000 reviews.
-* **Geographic Proximity**: Groups nearby places into the same day using Haversine clustering to minimize zigzagging across towns.
+### 5. 📊 Built-In LLM Evaluation Framework
+* Automated scoring via `GET /trips/{trip_id}/evaluate`:
+  - **Constraint Satisfaction**, **Interest Coverage**, **Safety Adherence**, **Coherence**, and optional **LLM-as-a-Judge** (Accuracy, Coherence, Relevance, Fluency, Safety).
 
 ---
 
 ## 🏛️ System Architecture
 
+The central [`Orchestrator`](app/orchestrator.py) drives **3 Consolidated Higher-Order Agents** over shared `TripState` memory (while preserving granular stage handlers for step-by-step execution):
+
 ```mermaid
 flowchart TD
-    User([Traveler / API Client]) <--> REST[FastAPI REST Layer]
-    
-    subgraph Core ["State & Stage Management"]
-        REST --> Orch[Orchestrator Stage Machine]
-        State[("TripState (Shared Memory)")] <--> Orch
-    end
-    
-    subgraph Pipeline ["Agent Pipeline"]
-        Orch --> Intake[1. Intake Agent]
-        Orch --> Locate[2. Locate Agent]
-        Orch --> Safety[3. Safety Agent]
-        Orch --> Weather[4. Weather Agent]
-        Orch --> Places[5. Places Agent]
-        Orch --> Itinerary[6. Itinerary Planner]
-        Orch --> Critic[7. Critic Agent]
-        Orch --> HITL{8. HITL Gate}
-        Orch --> Booking[9. Booking Agent]
-        Orch --> Presenter[10. Presenter Agent]
+    User([Traveler / CLI / REST API]) <--> Orch[Central Orchestrator Stage Machine]
+
+    subgraph A1 ["1. DiscoveryAgent"]
+        Intake[IntakeAgent - LLM] --> Locate[LocateAgent - OSRMRoute / Open-Meteo]
+        Locate --> Safety[SafetyAgent - USGS, GDACS, NASA EONET, Open-Meteo Severe]
+        Locate --> Weather[WeatherAgent - Open-Meteo Forecast]
+        Safety & Weather --> Gate{Safety Gate}
+        Gate -- Safe / Moderate --> Places[PlacesAgent - OSM Nominatim / Google Places]
     end
 
-    Critic -- Timing / Capacity Issues --> Itinerary
-    HITL -- Awaiting Approval --> User
-    HITL -- Confirmed --> Booking
+    subgraph A2 ["2. PlanningValidationAgent"]
+        RF1[RouteFinder - OSRM Duration Matrix & Fastest Order] --> Planner[ItineraryAgent - LLM]
+        Planner --> Critic[CriticAgent - OSRM Real-Road Validator]
+        Critic -- Issues Found --> Planner
+        Critic -- Validated --> RF2[RouteFinder - Alternatives, Turns & OSM Live Map URLs]
+    end
+
+    subgraph A3 ["3. ApprovalBookingAgent"]
+        Present[PresenterAgent - Plan + Weather + Safety + Live Maps] --> HITL{Human Approval Gate}
+        HITL -- Awaiting Confirmation --> User
+        HITL -- Approved --> Booker[BookingAgent - Sandbox Ledger]
+    end
+
+    Orch --> A1
+    Gate -- High Risk: Avoid --> Present
+    A1 --> A2
+    A2 --> A3
 ```
 
-### Complete Agent Roster
+### Consolidated & Specialist Agents
 
-| # | Agent | File | Primary Responsibility |
-|---|---|---|---|
-| 1 | **Intake Agent** | [`app/agents/intake.py`](app/agents/intake.py) | Parses traveler messages into structured `TripRequest`. Rejects past dates; pauses cleanly on missing input (`NeedsInput`). |
-| 2 | **Locate Agent** | [`app/agents/locate.py`](app/agents/locate.py) | Geocodes destination into latitude/longitude (`GeoPoint`). |
-| 3 | **Safety Agent** | [`app/agents/safety.py`](app/agents/safety.py) | Scans USGS/GDACS feeds. **Safety Gate**: Immediately halts downstream planning if risk is `"avoid"`. |
-| 4 | **Weather Agent** | [`app/agents/weather.py`](app/agents/weather.py) | Fetches daily forecast. Degrades gracefully with warnings if external API is unreachable. |
-| 5 | **Places Agent** | [`app/agents/places.py`](app/agents/places.py) | Discovers candidate attractions and dining around coordinates. |
-| 6 | **Scoring Agent** | [`app/planning.py`](app/planning.py) | Bayesian review-weighted ranking and spatial proximity sorting. |
-| 7 | **Itinerary Planner** | [`app/agents/itinerary.py`](app/agents/itinerary.py) | Assembles daily themes, stops, and durations matching traveler preferences. |
-| 8 | **Critic Agent** | [`app/agents/critic.py`](app/agents/critic.py) | Deterministic arithmetic validator. Checks travel gaps, max busy time, and curfews. |
-| 9 | **Repair Agent** | [`app/agents/repair.py`](app/agents/repair.py) | Applies targeted schedule adjustments when the critic identifies issues. |
-| 10 | **Booking Agent** | [`app/agents/booking.py`](app/agents/booking.py) | Prepares lodging and transport reservations. Runs only after human approval. |
-| 11 | **Presenter Agent** | [`app/agents/presenter.py`](app/agents/presenter.py) | Renders a polished, traveler-ready Markdown summary with safety notes and weather. |
+| Consolidated Agent | Internal Specialist Agents | File |
+|---|---|---|
+| **1. Discovery Agent** | `IntakeAgent`, `LocateAgent`, `SafetyAgent`, `WeatherAgent`, `PlacesAgent` | [`app/agents/discovery.py`](app/agents/discovery.py) |
+| **2. Planning & Validation Agent** | `RouteFinderAgent`, `ItineraryAgent`, `CriticAgent` | [`app/agents/planning_validation.py`](app/agents/planning_validation.py) |
+| **3. Approval & Booking Agent** | `PresenterAgent`, Human Approval Gate, `BookingAgent` | [`app/agents/approval_booking.py`](app/agents/approval_booking.py) |
+
+> **Real-Time Integrations (Zero Fake Fallbacks)**:
+> * **LLM**: Local **Ollama** (`gemma3:4b`) or **Google Gemini** (`gemini-2.0-flash`)
+> * **Geocoding & Road Routing / Matrices**: **OSRMRoute** (`osrmroute.com`) + **OpenStreetMap** live map links (+ Open-Meteo geocoding fallback)
+> * **Places Discovery**: **OpenStreetMap Nominatim** (bounded real-time POIs) or optional **Google Places API**
+> * **Weather**: **Open-Meteo Forecast API**
+> * **Disasters & Hazards**: **USGS Earthquakes**, **GDACS**, **NASA EONET v3**, **Open-Meteo Severe Weather**
 
 ---
 
@@ -106,44 +109,50 @@ flowchart TD
 ```text
 trip_planner/
 ├── app/
-│   ├── agents/               # 10 Specialized Multi-Agent implementations
-│   │   ├── base.py           # Protocol definitions & clocks
-│   │   ├── intake.py         # Request parsing & input validation
-│   │   ├── locate.py         # Geocoding agent
-│   │   ├── safety.py         # Risk analysis & hazard alerts
-│   │   ├── weather.py        # Forecast retrieval
-│   │   ├── places.py         # Candidate search
-│   │   ├── scoring.py        # Bayesian place scoring
-│   │   ├── itinerary.py      # Day-by-day plan assembler
-│   │   ├── validator.py      # Validation interface
-│   │   ├── critic.py         # Deterministic schedule audit
-│   │   ├── repair.py         # Focused itinerary repair
-│   │   ├── booking.py        # Idempotent reservation handler
-│   │   └── presenter.py      # Markdown itinerary synthesizer
-│   ├── adapters.py           # HTTP external adapters (Google Places, Open-Meteo, etc.)
-│   ├── bootstrap.py          # Composition root & dependency wiring
-│   ├── config.py             # Environment & settings configuration
-│   ├── docs.py               # Dynamic documentation provider (langgraph-docs pattern)
-│   ├── errors.py             # Domain exceptions (NeedsInput, RetryableError)
-│   ├── evaluation.py         # LLM evaluation metrics & LLM-as-a-Judge
-│   ├── http.py               # Robust HTTP client wrapper with retries
-│   ├── llm.py                # LLM protocol, Ollama adapter, & self-repair engine
-│   ├── main.py               # FastAPI REST application routes
-│   ├── models.py             # Pydantic v2 schemas & TripState shared memory
-│   ├── orchestrator.py       # Deterministic stage machine with execution tracing
-│   ├── planning.py           # Pure mathematical algorithms (Haversine, Clustering, Feasibility)
-│   ├── ports.py              # Interface protocols for external services
-│   └── prompts.py            # Strictly grounded agent system prompts
+│   ├── agents/
+│   │   ├── discovery.py           # Agent 1: Intake + Locate + Safety + Weather + Places
+│   │   ├── planning_validation.py # Agent 2: RouteFinder + Planner + Critic self-repair loop
+│   │   ├── approval_booking.py    # Agent 3: Presenter + Human Approval Gate + Booking
+│   │   ├── route_finder.py        # Live OSRM maps, route alternatives, TSP ordering & OSM URLs
+│   │   ├── base.py                # Agent & Clock protocols
+│   │   ├── intake.py              # Request parsing & date validation
+│   │   ├── locate.py              # Geocoding agent
+│   │   ├── safety.py              # Multi-source real-time disaster & hazard advisor
+│   │   ├── weather.py             # Daily forecast retrieval
+│   │   ├── places.py              # Bounded POI search
+│   │   ├── scoring.py             # Bayesian place scoring
+│   │   ├── itinerary.py           # Route-aware day-by-day schedule builder
+│   │   ├── validator.py           # Validation helper
+│   │   ├── critic.py              # OSRM-backed arithmetic schedule critic
+│   │   ├── repair.py              # Focused itinerary repair helper
+│   │   ├── booking.py             # Deterministic reservation ledger
+│   │   └── presenter.py           # Grounded Markdown summary generator
+│   ├── adapters.py                # Real-time API adapters (OSRMRoute, OSM, Open-Meteo, USGS, GDACS, NASA EONET)
+│   ├── bootstrap.py               # Composition root & dependency wiring
+│   ├── config.py                  # .env & environment configuration
+│   ├── docs.py                    # Travel guidelines & rubric knowledge base
+│   ├── errors.py                  # NeedsInput, RetryableError
+│   ├── evaluation.py              # Automated metrics & LLM-as-a-Judge
+│   ├── http.py                    # Async HTTP JSON helper
+│   ├── llm.py                     # Ollama & Gemini backends with structured JSON self-repair
+│   ├── main.py                    # FastAPI REST application
+│   ├── models.py                  # Pydantic v2 schemas, TripRoutePlan, & TripState
+│   ├── orchestrator.py            # State machine & consolidated pipeline runner
+│   ├── planning.py                # Haversine, Bayesian scoring, clustering, feasibility rules
+│   ├── ports.py                   # Protocol interfaces (Geocoder, MapsRouteProvider, HazardSource, etc.)
+│   └── prompts.py                 # Grounded system prompts
 ├── tests/
-│   ├── fakes.py              # Mock backends and scripted LLM test doubles
-│   ├── test_api.py           # FastAPI endpoint tests
-│   ├── test_core_parts.py    # Unit tests for core requirements
-│   ├── test_docs.py          # DocsProvider tests
-│   ├── test_evaluation.py    # Evaluation metric tests
-│   ├── test_orchestrator.py  # Orchestrator & HITL tests
-│   └── test_planning.py      # Spatial & arithmetic planning tests
-├── pytest.ini                # Pytest configuration
-├── requirements.txt          # Python dependencies
+│   ├── fakes.py                   # Scripted LLM & service test doubles
+│   ├── test_api.py                # FastAPI endpoint tests
+│   ├── test_core_parts.py         # Core architecture & stage-machine tests
+│   ├── test_docs.py               # DocsProvider tests
+│   ├── test_evaluation.py         # Evaluation metric tests
+│   ├── test_orchestrator.py       # Orchestrator, safety gate & HITL tests
+│   ├── test_planning.py           # Spatial & feasibility tests
+│   └── test_route_finder.py       # Fastest route, TSP optimization & 3-agent loop tests
+├── run_cli.py                     # Interactive real-time terminal CLI
+├── pytest.ini                     # Pytest configuration
+├── requirements.txt               # Python dependencies
 └── README.md
 ```
 
@@ -152,15 +161,15 @@ trip_planner/
 ## 🚀 Getting Started
 
 ### Prerequisites
-* Python 3.12+
-* [Ollama](https://ollama.ai) (optional for local inference; defaults to `llama3.1:8b`)
-* Google Places API Key
+* **Python 3.12+**
+* **[Ollama](https://ollama.ai)** running locally with a 3–4 GB model such as `gemma3:4b` (`ollama pull gemma3:4b`) — or a `GEMINI_API_KEY`
+* **OSRMRoute API Key** from [osrmroute.com](https://osrmroute.com) for live road routing, route alternatives, and geocoding
 
 ### 1. Installation
 
 ```bash
-git clone https://github.com/varunsivasamy/trip_pallaner_agent.git
-cd trip_pallaner_agent
+git clone https://github.com/varunsivasamy/trip_povam_agent.git
+cd trip_povam_agent
 
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
@@ -170,21 +179,43 @@ pip install -r requirements.txt
 
 ### 2. Environment Configuration
 
-Set the following environment variables (or create a `.env` file):
+Create a `.env` file in the project root (do not commit `.env` to Git):
 
-```bash
-export GOOGLE_PLACES_API_KEY="your_google_places_api_key"
-export OLLAMA_URL="http://localhost:11434"
-export OLLAMA_MODEL="llama3.1:8b"
-export HTTP_TIMEOUT_S="120"
+```env
+# Local LLM (Ollama)
+LLM_PROVIDER=ollama
+OLLAMA_URL=http://localhost:11434
+OLLAMA_MODEL=gemma3:4b
+HTTP_TIMEOUT_S=120
+
+# OSRMRoute (Geocoding + Live Road Routing & Route Finder)
+OSRMROUTE_API_KEY=your_osrmroute_api_key
+OSRMROUTE_BASE_URL=https://osrmroute.com
+
+# Optional: Google Places API (if omitted, real-time OpenStreetMap Nominatim is used)
+# GOOGLE_PLACES_API_KEY=your_google_places_api_key
+
+# Optional: Gemini API (if using LLM_PROVIDER=gemini)
+# GEMINI_API_KEY=your_gemini_api_key
 ```
 
-### 3. Running the Server
+### 3. Running the Interactive CLI
+
+```bash
+python run_cli.py
+```
+
+Example prompts:
+* `Plan a 3-day trip to Munnar from Coimbatore starting 2026-12-05`
+* `Plan a 2-day trip to Goa from Mumbai starting 2026-12-06, book it`
+
+### 4. Running the FastAPI Server
 
 ```bash
 uvicorn app.main:app --reload --port 8000
 ```
-API Documentation will be live at:
+
+API Documentation is available at:
 * Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs)
 * ReDoc: [http://localhost:8000/redoc](http://localhost:8000/redoc)
 
@@ -198,11 +229,11 @@ POST /trips
 Content-Type: application/json
 
 {
-  "message": "Plan a 2-day trip to Munnar from Coimbatore starting 2026-11-10 with tea garden visits and book it"
+  "message": "Plan a 2-day trip to Munnar from Coimbatore starting 2026-12-10 with tea garden visits and book it"
 }
 ```
 
-### 2. Follow-Up Message / Answering Questions
+### 2. Follow-Up Message / Chat Confirmation
 ```http
 POST /trips/{trip_id}/messages
 Content-Type: application/json
@@ -222,7 +253,7 @@ Content-Type: application/json
 }
 ```
 
-### 4. Fetch Trip State
+### 4. Fetch Trip State (Includes `route_plan`, `safety`, `weather`, `itinerary`, `reservations`)
 ```http
 GET /trips/{trip_id}
 ```
@@ -231,55 +262,20 @@ GET /trips/{trip_id}
 ```http
 GET /trips/{trip_id}/evaluate
 ```
-**Sample Evaluation Output:**
-```json
-{
-  "trip_id": "4b6d05f333ec4d57816df98967b5d19a",
-  "overall_score": 0.95,
-  "automated_metrics": [
-    {
-      "name": "Constraint Satisfaction",
-      "score": 1.0,
-      "passed": true,
-      "details": "All day schedules meet feasibility constraints."
-    },
-    {
-      "name": "Interest Coverage",
-      "score": 1.0,
-      "passed": true,
-      "details": "Matched 1 of 1 interests: tea gardens"
-    },
-    {
-      "name": "Safety Adherence",
-      "score": 1.0,
-      "passed": true,
-      "details": "Safety risk level: low, recommendation: proceed"
-    },
-    {
-      "name": "Coherence",
-      "score": 1.0,
-      "passed": true,
-      "details": "Sequential day numbering and unique place visits verified."
-    }
-  ],
-  "execution_steps": 8,
-  "issues": []
-}
-```
 
 ---
 
 ## 🧪 Testing
 
-The repository features comprehensive unit and integration test coverage:
+Run the full unit and integration test suite:
 
 ```bash
-python -m pytest
+python -m pytest tests/ -v --tb=short
 ```
 
 Output:
 ```text
-======================== 35 passed, 1 warning in 5.01s ========================
+======================== 40 passed, 1 warning in 5.43s ========================
 ```
 
 ---

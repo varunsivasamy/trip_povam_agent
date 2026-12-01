@@ -1,6 +1,7 @@
 """Concrete implementations of the ports: free public APIs, OSRMRoute, Google Places, and sandbox booker."""
 
 import asyncio
+from collections.abc import Sequence
 import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -108,7 +109,7 @@ class OsrmRouteGeocoder:
 
 
 class OsrmRouteRouter:
-    """Real-time road routing via OSRMRoute (`/api/v1/osrm/route/v1/driving/...`)."""
+    """Real-time road routing, route alternatives, and duration matrices via OSRMRoute (`/api/v1/osrm/...`)."""
 
     def __init__(
         self,
@@ -117,16 +118,20 @@ class OsrmRouteRouter:
         base_url: str = "https://osrmroute.com",
     ) -> None:
         self._http = http
-        self._base = f"{base_url.rstrip('/')}/api/v1/osrm/route/v1/driving"
+        self._api_root = f"{base_url.rstrip('/')}/api/v1/osrm"
         self._headers = {"Authorization": f"Bearer {api_key}"}
 
+    @staticmethod
+    def _encode_coords(waypoints: Sequence[tuple[float, float]]) -> str:
+        return ";".join(f"{lon},{lat}" for lat, lon in waypoints)
+
     async def travel_minutes(self, origin: Place, destination: Place) -> int | None:
-        coords = f"{origin.longitude},{origin.latitude};{destination.longitude},{destination.latitude}"
+        coords = self._encode_coords([(origin.latitude, origin.longitude), (destination.latitude, destination.longitude)])
         try:
             data = await request_json(
                 self._http,
                 "GET",
-                f"{self._base}/{coords}",
+                f"{self._api_root}/route/v1/driving/{coords}",
                 params={"overview": "false"},
                 headers=self._headers,
                 timeout=10.0,
@@ -138,6 +143,65 @@ class OsrmRouteRouter:
             return None
         driving_min = round(float(routes[0]["duration"]) / 60.0)
         return max(1, driving_min) + TRAVEL_OVERHEAD_MINUTES
+
+    async def find_routes(
+        self,
+        waypoints: Sequence[tuple[float, float]],
+        *,
+        profile: str = "driving",
+        alternatives: bool = True,
+        steps: bool = True,
+    ) -> dict[str, Any] | None:
+        if len(waypoints) < 2:
+            return None
+        coords = self._encode_coords(waypoints)
+        params = {
+            "alternatives": "true" if (alternatives and len(waypoints) == 2) else "false",
+            "steps": "true" if steps else "false",
+            "overview": "simplified" if len(waypoints) == 2 else "false",
+            "geometries": "geojson",
+        }
+        try:
+            resp = await self._http.get(
+                f"{self._api_root}/route/v1/{profile}/{coords}",
+                params=params,
+                headers=self._headers,
+                timeout=25.0,
+            )
+            if resp.status_code == 422:
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RetryableError(f"GET route failed: {exc}") from exc
+        if data.get("code") != "Ok" or not data.get("routes"):
+            return None
+        return data
+
+    async def duration_matrix(
+        self,
+        waypoints: Sequence[tuple[float, float]],
+        *,
+        profile: str = "driving",
+    ) -> list[list[float]] | None:
+        if len(waypoints) < 2:
+            return None
+        coords = self._encode_coords(waypoints)
+        try:
+            resp = await self._http.get(
+                f"{self._api_root}/table/v1/{profile}/{coords}",
+                params={"annotations": "duration"},
+                headers=self._headers,
+                timeout=15.0,
+            )
+            if resp.status_code == 422:
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RetryableError(f"GET table failed: {exc}") from exc
+        durations = data.get("durations")
+        return durations if isinstance(durations, list) else None
 
 
 class OpenMeteoForecast:

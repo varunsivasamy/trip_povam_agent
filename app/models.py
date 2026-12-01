@@ -20,6 +20,13 @@ _TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
 
 
 class Stage(StrEnum):
+    # Consolidated 3-Agent + Route Finder Stages
+    DISCOVERY = "discovery"                     # Agent 1 (Intake, Locate, Safety, Weather, Places)
+    PLANNING_VALIDATION = "planning_validation" # Agent 2 (Planner + Critic with self-repair)
+    ROUTE_FINDING = "route_finding"             # Agent 3 (Live Maps Integration & Fastest Route Finder)
+    APPROVAL_BOOKING = "approval_booking"       # Agent 4 (Presenter + Human Approval + Booker)
+
+    # Legacy granular stages for backwards compatibility
     INTAKE = "intake"
     LOCATE = "locate"
     ASSESS = "assess"
@@ -28,6 +35,8 @@ class Stage(StrEnum):
     REVIEW = "review"
     BOOKING = "booking"
     PRESENT = "present"
+
+    # Terminal states
     DONE = "done"
     NEEDS_INPUT = "needs_input"
     FAILED = "failed"
@@ -128,6 +137,40 @@ class CritiqueResult(BaseModel):
     fix_instructions: list[str] = Field(default_factory=list)
 
 
+class RouteOption(BaseModel):
+    label: str
+    distance_km: float = Field(ge=0.0)
+    duration_minutes: int = Field(ge=0)
+    road_summary: str = ""
+    is_fastest: bool = False
+
+
+class DayRoute(BaseModel):
+    day: int = Field(ge=1)
+    total_distance_km: float = Field(default=0.0, ge=0.0)
+    total_duration_minutes: int = Field(default=0, ge=0)
+    optimized_order_applied: bool = False
+    time_saved_minutes: int = Field(default=0, ge=0)
+    stop_names: list[str] = Field(default_factory=list)
+    road_summaries: list[str] = Field(default_factory=list)
+    turn_directions: list[str] = Field(default_factory=list)
+    alternatives: list[RouteOption] = Field(default_factory=list)
+    live_map_url: str = ""
+
+
+class TripRoutePlan(BaseModel):
+    provider: str = "OSRMRoute + OpenStreetMap"
+    profile: str = "driving"
+    origin_to_destination: RouteOption | None = None
+    origin_alternatives: list[RouteOption] = Field(default_factory=list)
+    origin_live_map_url: str | None = None
+    daily_routes: list[DayRoute] = Field(default_factory=list)
+    total_trip_distance_km: float = Field(default=0.0, ge=0.0)
+    total_trip_driving_minutes: int = Field(default=0, ge=0)
+    total_time_saved_minutes: int = Field(default=0, ge=0)
+    summary: str = ""
+
+
 class BookingItem(BaseModel):
     kind: Literal["transport", "lodging"]
     description: str
@@ -158,6 +201,7 @@ class TripState(BaseModel):
     weather: list[DailyWeather] = Field(default_factory=list)
     places: list[Place] = Field(default_factory=list)
     itinerary: ItineraryPlan | None = None
+    route_plan: TripRoutePlan | None = None
     review_issues: list[str] = Field(default_factory=list)
     fix_instructions: list[str] = Field(default_factory=list)
     review_rounds: int = 0
@@ -175,13 +219,13 @@ class TripState(BaseModel):
     def confirm_booking(self) -> None:
         """Confirm booking in human-in-the-loop flow."""
         self.request.booking_confirmed = True
-        self.stage = Stage.BOOKING
+        self.stage = Stage.APPROVAL_BOOKING
         self.question = None
 
     def cancel_booking(self) -> None:
         """Decline booking in human-in-the-loop flow; presents plan without booking."""
         self.request.booking_requested = False
-        self.stage = Stage.PRESENT
+        self.stage = Stage.APPROVAL_BOOKING
         self.question = None
 
     def add_user_message(self, text: str) -> None:
@@ -208,7 +252,7 @@ class TripState(BaseModel):
 
         self.stage = Stage.INTAKE
         self.question = self.error = self.reply = None
-        self.geo = self.safety = self.itinerary = None
+        self.geo = self.safety = self.itinerary = self.route_plan = None
         self.weather, self.places, self.review_issues, self.warnings = [], [], [], []
         self.execution_trace = []
         self.review_rounds = 0
@@ -255,6 +299,6 @@ class TripState(BaseModel):
             for day in (self.itinerary.days if self.itinerary else [])
         ]
         view = self.model_dump(
-            mode="json", include={"request", "safety", "weather", "reservations", "warnings"}
+            mode="json", include={"request", "safety", "weather", "route_plan", "reservations", "warnings"}
         )
         return {**view, "itinerary_days": days}

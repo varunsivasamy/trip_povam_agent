@@ -1,10 +1,14 @@
 import json
 from functools import partial
+from typing import TYPE_CHECKING
 
 from ..llm import LLM
 from ..models import ItineraryPlan, TripState
 from ..planning import cluster_by_day, day_capacities
 from ..prompts import ITINERARY_PROMPT
+
+if TYPE_CHECKING:
+    from .route_finder import RouteFinderAgent
 
 
 def _check_plan(plan: ItineraryPlan, known_ids: set[str], day_count: int) -> None:
@@ -20,19 +24,32 @@ def _check_plan(plan: ItineraryPlan, known_ids: set[str], day_count: int) -> Non
 class ItineraryAgent:
     name = "itinerary"
 
-    def __init__(self, llm: LLM) -> None:
+    def __init__(self, llm: LLM, route_finder: "RouteFinderAgent | None" = None) -> None:
         self._llm = llm
+        self._route_finder = route_finder
 
     async def run(self, state: TripState) -> None:
         requested_days = state.require_days()
         clusters = cluster_by_day(state.places, day_capacities(requested_days))
         if len(clusters) < requested_days:
             state.warn(f"Only enough well-rated places were found for {len(clusters)} of {requested_days} days.")
+
+        leg_hints_per_day: list[list[dict[str, object]]] = [[] for _ in clusters]
+        if self._route_finder is not None and clusters:
+            clusters, leg_hints_per_day, _ = await self._route_finder.optimize_clusters(clusters)
+
+        day_entries = []
+        for number, (cluster, leg_hints) in enumerate(zip(clusters, leg_hints_per_day, strict=True), start=1):
+            entry: dict[str, object] = {
+                "day": number,
+                "places": [place.model_dump(exclude={"address"}) for place in cluster],
+            }
+            if leg_hints:
+                entry["recommended_leg_travel"] = leg_hints
+            day_entries.append(entry)
+
         payload: dict[str, object] = {
-            "days": [
-                {"day": number, "places": [place.model_dump(exclude={"address"}) for place in cluster]}
-                for number, cluster in enumerate(clusters, start=1)
-            ],
+            "days": day_entries,
             "weather": [w.model_dump(mode="json") for w in state.weather],
             **state.request.model_dump(mode="json", include={"interests", "constraints"}),
             "review_issues": state.review_issues,
